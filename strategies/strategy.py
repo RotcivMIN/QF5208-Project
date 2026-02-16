@@ -1,159 +1,154 @@
+"""
+Daily Crypto Coin Selection Strategy — "量在价先"
+
+Core idea (one sentence):
+    "每天从币池中，选出成交量正在异常放大、但价格还没跟上的币买入"
+
+Factors:
+    ① VolSurge      (量)   — vol_MA5 / vol_MA20, measures volume surge
+    ② Momentum      (价)   — close.pct_change(20), measures price trend
+    ③ VolPriceDiv   (量价) — VolSurge / (1+|Momentum|), the core signal
+    ④ ZfStd         (过滤) — signed amplitude volatility, removes risky coins
+
+Data source: Local CSV files from Binance (see data/download_data.py)
+Backtest engine: Pure pandas (see backtest.py)
+
+Adapted from:
+    - position-mgmt-trading_v1.3.5 (PctChange factor)
+    - 超混合策略精心随机_25_v2 (ZfStd, VolumeMean, CCI factors)
+"""
+
 from lumibot.strategies import Strategy
+import numpy as np
+import pandas as pd
+import os
+
+from strategies.factors import compute_all_factors, rank_and_select
 
 
 class Strategy(Strategy):
     """
-    QF5208 Portfolio Management – Strategy Assignment
+    "量在价先" Daily Coin Selection Strategy
 
-    Your task:
-      - Design and implement your own trading / portfolio strategy.
-      - You will mainly work in `initialize` and `on_trading_iteration`.
-
-    Helpful LumiBot documentation:
-      - Lifecycle methods (when each function is called):
-        https://lumibot.lumiwealth.com/lifecycle_methods.html
-      - Strategy methods (how to get data, send orders, log, etc.):
-        https://lumibot.lumiwealth.com/strategy_methods.html
-      - Strategy properties (fields such as `self.cash`, `self.portfolio_value`, `self.sleeptime`):
-        https://lumibot.lumiwealth.com/strategy_properties.html
-      - Entities (what an `Asset`, `Order`, `Position`, etc. look like):
-        https://lumibot.lumiwealth.com/entities.html
-
-    High‑level pattern (very common in LumiBot strategies):
-      1. In `initialize`:
-         - Configure how often the strategy runs (`self.sleeptime`).
-         - Choose instruments (tickers) and risk limits (max position size, cash buffer, etc.).
-         - Optionally load parameters (e.g. from `self.get_parameters()`).
-      2. In `on_trading_iteration`:
-        - Read current portfolio (cash, positions).
-        - Get recent prices or other data.
-        - Compute your trading **signals** or ML/DL **model predictions** and turn them into target weights / target positions.
-        - Create orders and submit them.
-         - Log what you are doing so that you can debug and write your report.
+    Each trading day:
+      1. Load latest OHLCV data for all coins in the pool
+      2. Compute 4 factors per coin
+      3. Filter out high-volatility coins (ZfStd top 20%)
+      4. Rank by VolPriceDivergence (volume surging, price stable)
+      5. Select Top N coins, equal-weight rebalance
     """
 
     def initialize(self):
-        """
-        Called once before the strategy starts trading.
+        self.sleeptime = "1D"
 
-        Design tips:
-          - Choose **frequency** via `self.sleeptime`
-              e.g. "1D" (once per trading day), "60M" (once per hour), "5M" (every 5 minutes).
-          - Decide **what you can trade**
-              e.g. a list of tickers, sectors, or asset classes.
-          - Decide basic **risk constraints**
-              e.g. max weight per asset, minimum cash buffer, leverage rules.
-          - (Optional) Store configuration in attributes so that `on_trading_iteration` is easy to read.
+        # --- Data config ---
+        self.data_dir = os.path.join(os.path.dirname(__file__), '..', 'data')
+        self.lookback_bars = 60  # days of history for factor computation
 
-        Useful references:
-          - Lifecycle methods:
-              https://lumibot.lumiwealth.com/lifecycle_methods.html
-          - Strategy properties (what `self.sleeptime`, `self.cash`, etc. mean):
-              https://lumibot.lumiwealth.com/strategy_properties.html
-        """
+        # --- Factor parameters ---
+        self.vol_fast = 5       # VolSurge short MA window
+        self.vol_slow = 20      # VolSurge long MA window
+        self.mom_n = 20         # Momentum lookback
+        self.zfstd_n = 20       # ZfStd lookback
 
-        # === EXAMPLE CONFIGURATION PATTERN ===
-        #
-        # How often should this strategy run?
-        # once per trading day?
-        # self.sleeptime = "1D"
-        #
-        # What assets are we allowed to hold?
-        # self.target_assets = ["SPY", "QQQ"]
-        #
-        # Basic risk controls:
-        #   - Maximum fraction of portfolio value in any single asset.
-        #   - Minimum cash buffer to cover fees / slippage and reduce risk.
-        # self.max_weight_per_asset = 0.6     # e.g. ≤ 60% in any one asset
-        # self.min_cash_buffer = 0.05         # e.g. keep ≥ 5% in cash
-        #
-        # You can also pre‑compute or store anything you will re‑use later, for example:
-        #   - Lookback windows (e.g. 20‑day moving average).
-        #   - Parameter grids (e.g. momentum thresholds).
-        #   - State variables (e.g. last rebalance date).
-        #
-        # Example of a custom state variable:
-        # self.lookback_days = 20
+        # --- Selection parameters ---
+        self.top_n = 3              # number of coins to hold
+        self.vol_filter_pct = 0.80  # remove top 20% volatile coins
+        self.cash_buffer = 0.02     # keep 2% cash reserve
 
-        # TODO: replace this with your own initialization logic
+        # --- Discover coin pool from CSV files ---
+        self.coin_pool = self._discover_coins()
 
-        self.log_message("Initialized Strategy")
+        self.log_message(
+            f"Initialized: {len(self.coin_pool)} coins in pool, "
+            f"select top {self.top_n}"
+        )
+
+    def _discover_coins(self) -> list:
+        """Scan data/ directory for available CSV files."""
+        coins = []
+        if not os.path.isdir(self.data_dir):
+            return coins
+        for f in sorted(os.listdir(self.data_dir)):
+            if f.endswith('.csv') and '-USDT' in f:
+                coins.append(f.replace('.csv', ''))
+        return coins
+
+    def _load_coin_data(self, symbol: str, as_of_date=None) -> pd.DataFrame:
+        """Load CSV and return last `lookback_bars` rows up to as_of_date."""
+        filepath = os.path.join(self.data_dir, f"{symbol}.csv")
+        if not os.path.exists(filepath):
+            return pd.DataFrame()
+
+        df = pd.read_csv(filepath, parse_dates=['candle_begin_time'])
+        df = df.sort_values('candle_begin_time').reset_index(drop=True)
+
+        if as_of_date is not None:
+            df = df[df['candle_begin_time'] <= pd.Timestamp(as_of_date)]
+
+        return df.tail(self.lookback_bars)
 
     def on_trading_iteration(self):
-        """
-        Main trading loop – called every `self.sleeptime` during market hours.
+        portfolio_value = self.get_portfolio_value()
+        if portfolio_value <= 0:
+            return
 
-        Typical structure for this method:
-          1. **Observe current state**
-             - Read `self.get_portfolio_value()`, `self.get_cash()`.
-             - Inspect open positions via `self.get_positions()`.
-          2. **Get market data**
-             - Use methods such as:
-                 - `self.get_last_price("SPY")`
-                 - `self.get_historical_prices("SPY", length=..., timestep=...)`
-          3. **Compute signals / model predictions / targets**
-             - Example ideas:
-                 - Moving‑average crossover (trend following).
-                 - Mean reversion on recent returns.
-                 - Factor scores (value, momentum, quality, etc.).
-             - Or use ML/DL models (logistic / linear regression, tree‑based models, neural nets, etc.) that output
-               probabilities, expected returns, or scores.
-             - Translate your signal or model output into **target position sizes or weights**.
-          4. **Turn targets into orders**
-             - Compare target positions vs current positions.
-             - Use order methods:
-                 - `self.create_order(...)`
-                 - `self.submit_order(order)` or `self.submit_orders([order1, order2, ...])`
-             - Entities docs show what an `Order` or `Position` looks like:
-                 https://lumibot.lumiwealth.com/entities.html
-          5. **Log what happened**
-             - Use `self.log_message(...)` to record decisions, prices, and P&L.
-             - Good logging makes it much easier to debug and to write up your report.
+        # ----- 1. Compute factors for all coins -----
+        records = []
+        for symbol in self.coin_pool:
+            df = self._load_coin_data(symbol)
+            factors = compute_all_factors(
+                df, self.vol_fast, self.vol_slow, self.mom_n, self.zfstd_n
+            )
+            if factors is not None:
+                factors['symbol'] = symbol
+                records.append(factors)
 
-        Tip:
-          - Start simple (e.g. 1‑2 assets, basic rule), then iterate.
-          - Use the example strategies in the `strategies/` folder as concrete templates.
-        """
+        if len(records) < 3:
+            self.log_message("Not enough coins with valid factor data")
+            return
 
-        # === EXAMPLE SCAFFOLD =========
-        #
-        # 1. Read current portfolio state
-        # portfolio_value = self.get_portfolio_value()
-        # cash = self.get_cash()
-        # positions = self.get_positions()
-        #
-        # 2. Get latest prices or historical data for your assets
-        # price_spy = self.get_last_price("SPY")
-        # hist_spy = self.get_historical_prices("SPY", length=self.lookback_days, timestep="1D")
-        #
-        # 3. Compute your model prediction / signal and target position
-        # signal_or_score = ...  # e.g. indicator‑based signal OR ML/DL model output
-        # target_weight_spy = ...  # between 0 and 1 (or -1 and 1 if you short)
-        #
-        # 4. Convert target weights to target quantities and create / submit orders
-        # current_position_spy = self.get_position("SPY")
-        # current_qty = current_position_spy.quantity if current_position_spy is not None else 0
-        # target_qty = ...  # based on target_weight_spy * portfolio_value / price_spy
-        #
-        # if target_qty != current_qty:
-        #     order = self.create_order(
-        #         asset="SPY",
-        #         quantity=target_qty - current_qty,
-        #         side="buy" if target_qty > current_qty else "sell",
-        #     )
-        #     self.submit_order(order)
-        #
-        # 5. Log what you did (even if you decided to do nothing)
-        # self.log_message(
-        #     f"Signal={signal}, price={price_spy}, "
-        #     f"target_qty={target_qty}, current_qty={current_qty}, "
-        #     f"portfolio_value={portfolio_value}, cash={cash}"
-        # )
+        # ----- 2. Score, filter, and select top coins -----
+        selected = rank_and_select(records, self.top_n, self.vol_filter_pct)
 
-        # For now, we at least log the current portfolio; this is a safe default
-        # that you can keep even after adding your own trading logic.
+        if selected.empty:
+            self.log_message("No coins passed filters")
+            return
+
+        selected_symbols = set(selected['symbol'].tolist())
+        self.log_message(f"Selected: {selected_symbols}")
+        self.log_message(f"Scores:\n{selected[['symbol','vol_surge','momentum','vol_price_div','zfstd','score']].to_string(index=False)}")
+
+        # ----- 3. Rebalance: sell positions not selected -----
+        for position in self.get_positions():
+            sym = str(position.symbol)
+            if sym not in selected_symbols and position.quantity > 0:
+                order = self.create_order(sym, position.quantity, "sell")
+                self.submit_order(order)
+
+        # ----- 4. Buy selected coins (equal weight) -----
+        investable = portfolio_value * (1 - self.cash_buffer)
+        weight = 1.0 / len(selected_symbols)
+
+        for symbol in selected_symbols:
+            price = self.get_last_price(symbol)
+            if price is None or price <= 0:
+                continue
+
+            target_value = investable * weight
+            target_qty = target_value / price
+
+            position = self.get_position(symbol)
+            current_qty = position.quantity if position is not None else 0.0
+            delta = target_qty - current_qty
+
+            if abs(delta * price) < 1.0:
+                continue
+
+            side = "buy" if delta > 0 else "sell"
+            order = self.create_order(symbol, abs(delta), side)
+            self.submit_order(order)
+
         self.log_message(
-            f"[Strategy] "
-            f"Portfolio=${self.get_portfolio_value():,.2f}, Cash=${self.get_cash():,.2f}, "
-            f"Positions={self.get_positions()}"
+            f"Portfolio=${portfolio_value:,.2f}, Cash=${self.get_cash():,.2f}"
         )

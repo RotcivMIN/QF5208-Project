@@ -1,2 +1,5 @@
 lumibot
 python-dotenv
+ccxt
+pandas
+numpy
